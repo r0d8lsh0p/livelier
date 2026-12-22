@@ -1,4 +1,4 @@
-import { SimplePool, Filter, kinds, Event, EventTemplate } from 'nostr-tools';
+import { SimplePool, Filter, kinds, Event, EventTemplate, utils } from 'nostr-tools';
 import { cachedVerifyEvent, markEventVerified } from './event-verifier';
 import { RelayList } from '../relay-utils';
 import relayService from './relay.service';
@@ -28,6 +28,22 @@ export const QUERY_EOSE_DEADLINE = 10000; // 10 seconds
  * gets its turn. EOSE normally arrives in <2s; 4s is generous.
  */
 export const REPLACEABLE_QUERY_DEADLINE = 4000;
+/**
+ * How long a relay's socket may take to open when its caller names no
+ * deadline: a query's connect, and every reconnect after a drop. nostr-tools
+ * applies no connect deadline unless given one: a dead relay would hold its
+ * callers for as long as its TCP connect takes, the socket connecting all the
+ * while.
+ */
+export const RELAY_CONNECTION_TIMEOUT_MS = 4400;
+/**
+ * nostr-tools closes a relay idle this long unless told otherwise (0 = never).
+ * It is set on the pool after construction: the constructor ignores a 0. The
+ * bridge's publish relays sit idle between poll cycles and must not be torn
+ * down and redialled every cycle; a relay is only closed by our own code
+ * (cooldowns, close()).
+ */
+const NEVER_CLOSE_IDLE_RELAYS = 0;
 const SIGNER_OPERATION_TIMEOUT_MS = 60000;
 
 /**
@@ -605,6 +621,67 @@ export class ReplaceableEventLoader {
 
 }
 
+type PoolRelay = Awaited<ReturnType<SimplePool['ensureRelay']>>;
+
+const relaysWithConnectDeadline = new WeakSet<PoolRelay>();
+
+/**
+ * Gives every connect of this relay that names no deadline
+ * RELAY_CONNECTION_TIMEOUT_MS. nostr-tools' own reconnect after a drop calls
+ * connect() with no options, which means no deadline.
+ */
+function giveConnectsADeadline(relay: PoolRelay): void {
+  if (relaysWithConnectDeadline.has(relay)) return;
+  relaysWithConnectDeadline.add(relay);
+  const connect = relay.connect.bind(relay);
+  relay.connect = (opts) => connect({ ...opts, timeout: opts?.timeout ?? RELAY_CONNECTION_TIMEOUT_MS });
+}
+
+/**
+ * The pool ClientService uses: relays reconnect on their own after a drop,
+ * every connect with a deadline, and none is closed for being idle.
+ *
+ * Without the deadline, a reconnect to a relay that takes the TCP connection
+ * and never answers stays connecting, and every ensureRelay for that URL
+ * meanwhile waits on it, whatever deadline it asks for: one relay gone quiet
+ * would hold every query and publish that includes it.
+ */
+export class ReconnectingRelayPool extends SimplePool {
+  constructor() {
+    super({ enableReconnect: true, enablePing: true });
+    this.idleTimeout = NEVER_CLOSE_IDLE_RELAYS;
+    // Full Schnorr only on first sight of an event ID — see event-verifier.ts.
+    // Relays read this lazily in ensureRelay, so assigning here covers every
+    // connection the pool will ever open.
+    this.verifyEvent = cachedVerifyEvent;
+    this.trackRelays = true;
+  }
+
+  async ensureRelay(url: string, params?: Parameters<SimplePool['ensureRelay']>[1]): Promise<PoolRelay> {
+    const connecting = super.ensureRelay(url, {
+      ...params,
+      connectionTimeout: params?.connectionTimeout ?? RELAY_CONNECTION_TIMEOUT_MS,
+    });
+    const relay = this.relayJustEnsured(url);
+    if (relay) giveConnectsADeadline(relay);
+    return connecting;
+  }
+
+  /**
+   * The relay ensureRelay has just added for this URL (it adds it before its
+   * first await), or undefined. Never throws: on a URL nostr-tools cannot
+   * parse, ensureRelay's own promise rejects with that error, and a throw
+   * here would leave that rejection unhandled.
+   */
+  private relayJustEnsured(url: string): PoolRelay | undefined {
+    try {
+      return this.relays.get(utils.normalizeURL(url));
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 /**
  * ClientService - Core service for Nostr operations with caching
  *
@@ -617,7 +694,7 @@ export class ReplaceableEventLoader {
 class ClientService extends EventEmitter {
   static instance: ClientService;
   
-  private pool: SimplePool;
+  private pool: ReconnectingRelayPool;
   
   // Event cache and data loaders
   private eventCache = new LRUCache<string, Event>(10000);
@@ -671,12 +748,7 @@ class ClientService extends EventEmitter {
   constructor() {
     super();
     logWithTime('ClientService: Initializing (trackRelays=true, reconnect=true, ping=true)');
-    this.pool = new SimplePool({ enableReconnect: true, enablePing: true });
-    // Full Schnorr only on first sight of an event ID — see event-verifier.ts.
-    // Relays read this lazily in ensureRelay, so assigning here covers every
-    // connection the pool will ever open.
-    this.pool.verifyEvent = cachedVerifyEvent;
-    this.pool.trackRelays = true;
+    this.pool = new ReconnectingRelayPool();
     this.startConnectionMonitor();
   }
   
@@ -975,7 +1047,7 @@ class ClientService extends EventEmitter {
     await Promise.all(
       relays.map(async (url) => {
         try {
-          const relay = await this.pool.ensureRelay(url);
+          const relay = await this.pool.ensureRelay(url, { connectionTimeout: RELAY_CONNECTION_TIMEOUT_MS });
           // Query already satisfied while this relay was connecting.
           if (completedEarly) return;
           this.instrumentRelay(relay);

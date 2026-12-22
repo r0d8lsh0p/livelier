@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "nostr-tools": "^2.19.1"
+    "nostr-tools": "2.26.1"
   },
   "devDependencies": {
     "@noble/hashes": "^1.8.0",

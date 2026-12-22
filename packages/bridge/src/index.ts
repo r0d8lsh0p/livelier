@@ -1,11 +1,9 @@
 // Load env for local dev; container/Railway env overrides these.
 import 'dotenv/config';
 
-// Configure WebSocket polyfill for Node.js BEFORE importing anything that pulls
-// in nostr-tools.
-import WebSocket from 'ws';
-// @ts-ignore - assign Node ws as the global used by nostr-tools SimplePool
-global.WebSocket = WebSocket;
+// nostr-tools' WebSocket in Node, installed BEFORE anything that pulls in
+// nostr-tools.
+import './core/nostr/node-websocket';
 
 import { createLogger } from './logger';
 import { loadConfig } from './config';
